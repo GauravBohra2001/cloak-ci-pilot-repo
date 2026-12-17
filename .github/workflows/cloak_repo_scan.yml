@@ -1,12 +1,25 @@
 name: Cloak Repo Scan
 
+# Triggers: push to main/develop/feature branches, all PRs, and nightly at 4am UTC.
+# Adjust branches and cron to match your repo's workflow.
 on:
   push:
     branches:
       - main
+      - develop
+      - "feature/**"
   pull_request:
   schedule:
     - cron: "0 4 * * *"
+
+# ── Required GitHub Secrets ──────────────────────────────────────────────────
+# CLOAK_BASE_URL  : Cloak API base URL  (e.g. https://api.getcloakai.com)
+# CLOAK_API_TOKEN : Org token provided by Cloak during onboarding
+#
+# Optional:
+# CLOAK_BLOCK_ON_FAIL : Set to "true" to fail the workflow when Cloak returns
+#                       a "block" decision. Default is warn-only (non-blocking).
+# ─────────────────────────────────────────────────────────────────────────────
 
 permissions:
   contents: read
@@ -17,14 +30,26 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # ── Step 1: Checkout ──────────────────────────────────────────────────
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 0   # full history required for accurate PR diffs
 
+      # ── Step 2: Package repo ──────────────────────────────────────────────
+      # Uses git archive instead of zip -r to produce a clean, minimal archive.
+      # git archive only includes files tracked by git — it excludes .venv/,
+      # node_modules/, __pycache__/, build artifacts, and other gitignored junk.
+      # This produces a ZIP that is typically 10-50x smaller than zip -r and
+      # contains only the code that actually ships to production.
+      # Dependency vulnerabilities (in .venv/, node_modules/) are a separate
+      # concern handled by pip-audit / Dependabot — not by Cloak.
       - name: Build repository archive
         run: git archive HEAD --format=zip -o repo.zip
 
+      # ── Step 3: Compute changed paths (PR only) ───────────────────────────
+      # For PRs, passes the list of changed files so Cloak can run a
+      # focused changed-files scan instead of a full repo scan.
       - name: Compute changed paths for PRs
         id: changed
         shell: bash
@@ -39,6 +64,9 @@ jobs:
             echo "[]" > changed_paths.json
           fi
 
+      # ── Step 4: Submit scan ───────────────────────────────────────────────
+      # Calls POST /integrations/repo-scans with the repo zip and all
+      # traceability metadata. Returns a run_id used in subsequent steps.
       - name: Submit Cloak scan
         id: submit
         env:
@@ -64,7 +92,17 @@ jobs:
 
           CHANGED_PATHS_JSON="$(cat changed_paths.json)"
 
-          RESPONSE=$(curl -sS -X POST "${CLOAK_BASE_URL}/integrations/repo-scans" \
+          echo "Submitting scan: trigger=${TRIGGER_SOURCE}, mode=${SCAN_MODE}"
+
+          # Retried only when the connection is refused (curl exit 7), which is what a server
+          # being replaced by a deploy looks like and means the request never arrived. Any other
+          # failure might mean Cloak received the upload, and retrying would start a second scan.
+          SUBMIT_ATTEMPTS=3
+          ATTEMPT=1
+          RESPONSE=""
+          while [ $ATTEMPT -le $SUBMIT_ATTEMPTS ]; do
+            CURL_STATUS=0
+            RESPONSE=$(curl -sS --max-time 600 -X POST "${CLOAK_BASE_URL}/integrations/repo-scans" \
             -H "Authorization: Bearer ${CLOAK_API_TOKEN}" \
             -F "file=@repo.zip" \
             -F "repo_full_name=${{ github.repository }}" \
@@ -78,7 +116,19 @@ jobs:
             -F "scan_mode=${SCAN_MODE}" \
             -F "pull_request_number=${PR_NUMBER}" \
             -F "base_commit_sha=${BASE_SHA}" \
-            -F "changed_paths=${CHANGED_PATHS_JSON}")
+            -F "changed_paths=${CHANGED_PATHS_JSON}") || CURL_STATUS=$?
+            if [ $CURL_STATUS -eq 0 ]; then
+              break
+            fi
+            RESPONSE=""
+            if [ $CURL_STATUS -ne 7 ]; then
+              echo "::error::Could not submit the scan to Cloak (curl exit ${CURL_STATUS})."
+              exit 1
+            fi
+            echo "Cloak is not reachable (attempt ${ATTEMPT} of ${SUBMIT_ATTEMPTS}); it may be restarting."
+            ATTEMPT=$((ATTEMPT + 1))
+            if [ $ATTEMPT -le $SUBMIT_ATTEMPTS ]; then sleep 20; fi
+          done
 
           echo "Response: ${RESPONSE}"
 
@@ -95,17 +145,19 @@ jobs:
             exit 1
           fi
 
+          echo "Scan submitted. run_id=${RUN_ID}"
           echo "run_id=${RUN_ID}" >> $GITHUB_OUTPUT
-          echo "Scan submitted: run_id=${RUN_ID}"
 
-      # Waits for TWO phases to complete:
-      #   Phase 1 - Scanner (semgrep + LLM enrichment): ~3-5 min
-      #             status becomes "completed" when done
-      #   Phase 2 - Compliance Intelligence Agent: ~90-180 sec after scan
-      #             compliance_assessed_at is set when done
+      # ── Step 5: Wait for scan AND compliance agent to complete ────────────
+      # Cloak runs in two sequential phases:
+      #   Phase 1 — Scanner (semgrep + LLM enrichment): ~3-5 min
+      #             status becomes "completed" when this finishes.
+      #   Phase 2 — Compliance Intelligence Agent (reads actual source files,
+      #             writes auditor answers per control): ~90-180 sec after scan.
+      #             compliance_assessed_at is set when this finishes.
       #
-      # Both must complete before we read the CI decision, so the dashboard
-      # is fully populated when the developer clicks through.
+      # We wait for BOTH phases so that when the developer clicks through to
+      # the dashboard the full compliance report is already there — not loading.
       - name: Wait for scan and compliance analysis to complete
         id: wait
         env:
@@ -120,13 +172,25 @@ jobs:
 
           echo "Waiting for Cloak scanner and compliance agent (timeout: ${MAX_WAIT}s)..."
 
+          UNREACHABLE=0
           while [ $ELAPSED -lt $MAX_WAIT ]; do
-            RESP=$(curl -sS \
+            # Cloak can be briefly unreachable, most often while a deploy replaces its server.
+            # That is not a scan failure: an interrupted scan is resumed on the server under the
+            # same run_id, so keep waiting. This step runs under `bash -e`, so the request must
+            # be made inside an `if`, or a single failed call would end the build; the same goes
+            # for parsing a response body that is not JSON, such as a gateway error page.
+            if RESP=$(curl -sS --max-time 30 \
               -H "Authorization: Bearer ${CLOAK_API_TOKEN}" \
-              "${CLOAK_BASE_URL}/scans/${RUN_ID}")
+              "${CLOAK_BASE_URL}/scans/${RUN_ID}"); then
+              UNREACHABLE=0
+            else
+              UNREACHABLE=$((UNREACHABLE + 1))
+              RESP=""
+            fi
 
-            STATUS=$(echo "${RESP}" | jq -r '.data.status // "unknown"')
-            AGENT_DONE=$(echo "${RESP}" | jq -r '.data.compliance_assessed_at // empty')
+            STATUS=$(echo "${RESP}" | jq -r '.data.status // empty' 2>/dev/null || true)
+            AGENT_DONE=$(echo "${RESP}" | jq -r '.data.compliance_assessed_at // empty' 2>/dev/null || true)
+            [ -n "${STATUS}" ] || STATUS="unavailable"
 
             AGENT_LABEL="waiting"
             [ -n "${AGENT_DONE}" ] && AGENT_LABEL="done"
@@ -154,11 +218,20 @@ jobs:
           done
 
           if [ $ELAPSED -ge $MAX_WAIT ]; then
-            echo "::error::Timed out after ${MAX_WAIT}s."
+            if [ $UNREACHABLE -gt 0 ]; then
+              echo "::error::Timed out after ${MAX_WAIT}s. Cloak was unreachable for the last ${UNREACHABLE} checks."
+            else
+              echo "::error::Timed out after ${MAX_WAIT}s waiting for Cloak."
+            fi
             exit 1
           fi
 
-      - name: Read compliance decision
+      # ── Step 6: Read CI decision ──────────────────────────────────────────
+      # Reads GET /scans/{run_id}/ci.json for the machine-readable decision.
+      # decision = pass  → continue normally
+      # decision = warn  → print warning, continue (non-blocking by default)
+      # decision = block → annotate as error; fail only if CLOAK_BLOCK_ON_FAIL=true
+      - name: Read Cloak CI decision
         id: decision
         env:
           CLOAK_BASE_URL: ${{ secrets.CLOAK_BASE_URL }}
@@ -168,28 +241,49 @@ jobs:
         run: |
           RUN_ID="${{ steps.submit.outputs.run_id }}"
 
-          CI_RESPONSE=$(curl -sS \
-            -H "Authorization: Bearer ${CLOAK_API_TOKEN}" \
-            "${CLOAK_BASE_URL}/scans/${RUN_ID}/ci.json")
+          # Retried while Cloak may still be restarting. If the decision cannot be read at all,
+          # this step fails and says so: reporting "Clear" because the verdict could not be
+          # fetched would be a false pass, the one thing this action must never produce.
+          CI_RESPONSE=""
+          for ATTEMPT in 1 2 3; do
+            if CI_RESPONSE=$(curl -sS --max-time 30 \
+              -H "Authorization: Bearer ${CLOAK_API_TOKEN}" \
+              "${CLOAK_BASE_URL}/scans/${RUN_ID}/ci.json"); then
+              break
+            fi
+            CI_RESPONSE=""
+            echo "Cloak is not reachable (attempt ${ATTEMPT} of 3); it may be restarting."
+            if [ "${ATTEMPT}" -lt 3 ]; then sleep 20; fi
+          done
 
-          DECISION=$(echo "${CI_RESPONSE}" | jq -r '.data.run_outcome.decision // "unknown"')
+          DECISION=$(echo "${CI_RESPONSE}" | jq -r '.data.run_outcome.decision // "unknown"' 2>/dev/null || true)
+          if [ -z "${DECISION}" ]; then
+            echo "::error::Could not read Cloak's decision for run ${RUN_ID}. The scan may have finished; check the Cloak dashboard."
+            exit 1
+          fi
           OUTCOME=$(echo "${CI_RESPONSE}"  | jq -r '.data.run_outcome.outcome  // "unknown"')
           BLOCKING_REASONS=$(echo "${CI_RESPONSE}" | jq -r '.data.run_outcome.blocking_reasons // [] | join(", ")')
           WARNING_REASONS=$(echo "${CI_RESPONSE}"  | jq -r '.data.run_outcome.warning_reasons  // [] | join(", ")')
 
+          # Compliance posture from agent (available because we waited for agent completion)
           NOT_READY=$(echo "${CI_RESPONSE}"    | jq -r '.data.audit_readiness_summary.verdict_counts.not_ready // 0')
           AT_RISK=$(echo "${CI_RESPONSE}"      | jq -r '.data.audit_readiness_summary.verdict_counts.at_risk // 0')
           READY=$(echo "${CI_RESPONSE}"        | jq -r '.data.audit_readiness_summary.verdict_counts.audit_ready // 0')
           AGENT_AVAILABLE=$(echo "${CI_RESPONSE}" | jq -r '.data.audit_readiness_summary.available // false')
           CONFLICT_COUNT=$(echo "${CI_RESPONSE}"  | jq -r '.data.audit_readiness_summary.conflict_count // 0')
 
-          # Extract conflict control names from the warning that starts with "agent_found_issues_scanner_missed:"
+          # Extract conflict control names from warning reasons
           CONFLICT_CONTROLS=$(echo "${WARNING_REASONS}" | grep -o 'agent_found_issues_scanner_missed:[^,]*' | sed 's/agent_found_issues_scanner_missed://' || true)
 
+          # Suppression count (# cloak:ignore annotations in source)
+          # Only used for the suppression notice below, so an unreadable response is not fatal.
+          REPORT_RESPONSE=$(curl -sS --max-time 30 \
+            -H "Authorization: Bearer ${CLOAK_API_TOKEN}" \
+            "${CLOAK_BASE_URL}/scans/${RUN_ID}/report.json" || true)
+          SUPPRESSED=$(echo "${REPORT_RESPONSE}" | jq -r '.data.scan_summary.suppress.inline // 0' 2>/dev/null || echo "0")
+
           # Map internal decision value to a developer-friendly label
-          if [ "${DECISION}" = "block" ]; then
-            DISPLAY_DECISION="Flagged"
-          elif [ "${DECISION}" = "warn" ]; then
+          if [ "${DECISION}" = "block" ] || [ "${DECISION}" = "warn" ]; then
             DISPLAY_DECISION="Flagged"
           else
             DISPLAY_DECISION="Clear"
@@ -208,6 +302,10 @@ jobs:
           fi
           if [ -n "${BLOCKING_REASONS}" ]; then
             echo "  Issues            : ${BLOCKING_REASONS}"
+          fi
+          if [ "${SUPPRESSED}" != "0" ] && [ "${SUPPRESSED}" != "null" ] && [ -n "${SUPPRESSED}" ]; then
+            echo "  Suppressed        : ${SUPPRESSED} finding(s) via # cloak:ignore"
+            echo "::notice::${SUPPRESSED} finding(s) suppressed via # cloak:ignore. Visible in audit report and code diff."
           fi
           echo ""
           echo "  Dashboard: https://app.getcloakai.com/scan/${RUN_ID}"
