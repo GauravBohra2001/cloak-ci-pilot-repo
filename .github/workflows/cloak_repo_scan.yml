@@ -132,10 +132,10 @@ jobs:
 
           echo "Response: ${RESPONSE}"
 
-          RUN_ID=$(echo "${RESPONSE}" | jq -r '.data.run_id // empty')
+          RUN_ID=$(jq -r '.data.run_id // empty' <<<"${RESPONSE}" 2>/dev/null || true)
           if [ -z "${RUN_ID}" ]; then
-            ERROR_CODE=$(echo "${RESPONSE}" | jq -r '.error.code // empty')
-            ERROR_MSG=$(echo "${RESPONSE}"  | jq -r '.error.message // empty')
+            ERROR_CODE=$(jq -r '.error.code // empty' <<<"${RESPONSE}" 2>/dev/null || true)
+            ERROR_MSG=$(jq -r '.error.message // empty' <<<"${RESPONSE}" 2>/dev/null || true)
             if [ "${ERROR_CODE}" = "rate_limited" ]; then
               echo "::error::Cloak rate limit reached. ${ERROR_MSG}"
             else
@@ -172,7 +172,7 @@ jobs:
 
           echo "Waiting for Cloak scanner and compliance agent (timeout: ${MAX_WAIT}s)..."
 
-          UNREACHABLE=0
+          UNAVAILABLE=0
           while [ $ELAPSED -lt $MAX_WAIT ]; do
             # Cloak can be briefly unreachable, most often while a deploy replaces its server.
             # That is not a scan failure: an interrupted scan is resumed on the server under the
@@ -182,15 +182,19 @@ jobs:
             if RESP=$(curl -sS --max-time 30 \
               -H "Authorization: Bearer ${CLOAK_API_TOKEN}" \
               "${CLOAK_BASE_URL}/scans/${RUN_ID}"); then
-              UNREACHABLE=0
+              :
             else
-              UNREACHABLE=$((UNREACHABLE + 1))
               RESP=""
             fi
 
-            STATUS=$(echo "${RESP}" | jq -r '.data.status // empty' 2>/dev/null || true)
-            AGENT_DONE=$(echo "${RESP}" | jq -r '.data.compliance_assessed_at // empty' 2>/dev/null || true)
-            [ -n "${STATUS}" ] || STATUS="unavailable"
+            STATUS=$(jq -r '.data.status // empty' <<<"${RESP}" 2>/dev/null || true)
+            AGENT_DONE=$(jq -r '.data.compliance_assessed_at // empty' <<<"${RESP}" 2>/dev/null || true)
+            if [ -n "${STATUS}" ]; then
+              UNAVAILABLE=0
+            else
+              STATUS="unavailable"
+              UNAVAILABLE=$((UNAVAILABLE + 1))
+            fi
 
             AGENT_LABEL="waiting"
             [ -n "${AGENT_DONE}" ] && AGENT_LABEL="done"
@@ -218,8 +222,8 @@ jobs:
           done
 
           if [ $ELAPSED -ge $MAX_WAIT ]; then
-            if [ $UNREACHABLE -gt 0 ]; then
-              echo "::error::Timed out after ${MAX_WAIT}s. Cloak was unreachable for the last ${UNREACHABLE} checks."
+            if [ $UNAVAILABLE -gt 0 ]; then
+              echo "::error::Timed out after ${MAX_WAIT}s. Cloak did not report a usable status on the last ${UNAVAILABLE} checks."
             else
               echo "::error::Timed out after ${MAX_WAIT}s waiting for Cloak."
             fi
@@ -256,21 +260,21 @@ jobs:
             if [ "${ATTEMPT}" -lt 3 ]; then sleep 20; fi
           done
 
-          DECISION=$(echo "${CI_RESPONSE}" | jq -r '.data.run_outcome.decision // "unknown"' 2>/dev/null || true)
+          DECISION=$(jq -r '.data.run_outcome.decision // "unknown"' <<<"${CI_RESPONSE}" 2>/dev/null || true)
           if [ -z "${DECISION}" ]; then
             echo "::error::Could not read Cloak's decision for run ${RUN_ID}. The scan may have finished; check the Cloak dashboard."
             exit 1
           fi
-          OUTCOME=$(echo "${CI_RESPONSE}"  | jq -r '.data.run_outcome.outcome  // "unknown"')
-          BLOCKING_REASONS=$(echo "${CI_RESPONSE}" | jq -r '.data.run_outcome.blocking_reasons // [] | join(", ")')
-          WARNING_REASONS=$(echo "${CI_RESPONSE}"  | jq -r '.data.run_outcome.warning_reasons  // [] | join(", ")')
+          OUTCOME=$(jq -r '.data.run_outcome.outcome  // "unknown"' <<<"${CI_RESPONSE}")
+          BLOCKING_REASONS=$(jq -r '.data.run_outcome.blocking_reasons // [] | join(", ")' <<<"${CI_RESPONSE}")
+          WARNING_REASONS=$(jq -r '.data.run_outcome.warning_reasons  // [] | join(", ")' <<<"${CI_RESPONSE}")
 
           # Compliance posture from agent (available because we waited for agent completion)
-          NOT_READY=$(echo "${CI_RESPONSE}"    | jq -r '.data.audit_readiness_summary.verdict_counts.not_ready // 0')
-          AT_RISK=$(echo "${CI_RESPONSE}"      | jq -r '.data.audit_readiness_summary.verdict_counts.at_risk // 0')
-          READY=$(echo "${CI_RESPONSE}"        | jq -r '.data.audit_readiness_summary.verdict_counts.audit_ready // 0')
-          AGENT_AVAILABLE=$(echo "${CI_RESPONSE}" | jq -r '.data.audit_readiness_summary.available // false')
-          CONFLICT_COUNT=$(echo "${CI_RESPONSE}"  | jq -r '.data.audit_readiness_summary.conflict_count // 0')
+          NOT_READY=$(jq -r '.data.audit_readiness_summary.verdict_counts.not_ready // 0' <<<"${CI_RESPONSE}")
+          AT_RISK=$(jq -r '.data.audit_readiness_summary.verdict_counts.at_risk // 0' <<<"${CI_RESPONSE}")
+          READY=$(jq -r '.data.audit_readiness_summary.verdict_counts.audit_ready // 0' <<<"${CI_RESPONSE}")
+          AGENT_AVAILABLE=$(jq -r '.data.audit_readiness_summary.available // false' <<<"${CI_RESPONSE}")
+          CONFLICT_COUNT=$(jq -r '.data.audit_readiness_summary.conflict_count // 0' <<<"${CI_RESPONSE}")
 
           # Extract conflict control names from warning reasons
           CONFLICT_CONTROLS=$(echo "${WARNING_REASONS}" | grep -o 'agent_found_issues_scanner_missed:[^,]*' | sed 's/agent_found_issues_scanner_missed://' || true)
@@ -280,7 +284,7 @@ jobs:
           REPORT_RESPONSE=$(curl -sS --max-time 30 \
             -H "Authorization: Bearer ${CLOAK_API_TOKEN}" \
             "${CLOAK_BASE_URL}/scans/${RUN_ID}/report.json" || true)
-          SUPPRESSED=$(echo "${REPORT_RESPONSE}" | jq -r '.data.scan_summary.suppress.inline // 0' 2>/dev/null || echo "0")
+          SUPPRESSED=$(jq -r '.data.scan_summary.suppress.inline // 0' <<<"${REPORT_RESPONSE}" 2>/dev/null || echo "0")
 
           # Map internal decision value to a developer-friendly label
           if [ "${DECISION}" = "block" ] || [ "${DECISION}" = "warn" ]; then
