@@ -333,3 +333,26 @@ jobs:
           else
             echo "Cloak: no compliance issues found."
           fi
+
+      # ── Step 7: Stop the scan if this job was cancelled ───────────────────
+      # Without this, cancelling the job leaves the scan running on Cloak's side: the scanner and
+      # the compliance agent both run to completion, at full cost, to produce an answer nobody
+      # will read. That happens every time a run is cancelled by hand and every time a newer push
+      # supersedes this one.
+      #
+      # GitHub re-evaluates step conditions when a run is cancelled and lets the ones that still
+      # pass run, with several minutes of grace, which is far more than this request needs.
+      # See docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation
+      - name: Stop the Cloak scan if this job was cancelled
+        if: cancelled() && steps.submit.outputs.run_id != ''
+        env:
+          CLOAK_BASE_URL: ${{ secrets.CLOAK_BASE_URL }}
+          CLOAK_API_TOKEN: ${{ secrets.CLOAK_API_TOKEN }}
+        shell: bash
+        run: |
+          RUN_ID="${{ steps.submit.outputs.run_id }}"
+          echo "This job was cancelled. Telling Cloak to stop scan ${RUN_ID}."
+          curl -sS --max-time 30 -X POST \
+            -H "Authorization: Bearer ${CLOAK_API_TOKEN}" \
+            "${CLOAK_BASE_URL}/scans/${RUN_ID}/cancel?reason=the+CI+job+was+cancelled" \
+            || echo "Could not reach Cloak. The scan will stop on its own timeout instead."
