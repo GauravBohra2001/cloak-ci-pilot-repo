@@ -145,7 +145,18 @@ jobs:
             exit 1
           fi
 
-          echo "Scan submitted. run_id=${RUN_ID}"
+          # Which Cloak workspace this scan landed in. Print it even though the scan succeeded:
+          # a token pointed at the wrong organisation produces a green build and an empty
+          # dashboard, and without this line there is nothing to compare against the workspace
+          # name shown in the Cloak sidebar.
+          ORG_ID=$(jq -r '.data.org_id // empty' <<<"${RESPONSE}" 2>/dev/null || true)
+          if [ -n "${ORG_ID}" ]; then
+            echo "Scan submitted to workspace '${ORG_ID}'. run_id=${RUN_ID}"
+            echo "If that is not the workspace you watch in Cloak, the CLOAK_API_TOKEN secret"
+            echo "belongs to a different organisation and your results will appear elsewhere."
+          else
+            echo "Scan submitted. run_id=${RUN_ID}"
+          fi
           echo "run_id=${RUN_ID}" >> $GITHUB_OUTPUT
 
       # ── Step 5: Wait for scan AND compliance agent to complete ────────────
